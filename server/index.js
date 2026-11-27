@@ -144,9 +144,21 @@ app.get(["/cotrero.html", "/cotrero-medio.html"], (req, res, next) => {
 
 const clientDist = path.resolve(__dirname, "../client/dist");
 if (fs.existsSync(clientDist)) {
-  app.use(express.static(clientDist));
+  // Los archivos de /assets llevan la huella en el nombre: se guardan un año. La página y el
+  // service worker se revalidan siempre, para que un despliegue se note al instante.
+  const assetsDir = path.join(clientDist, "assets") + path.sep;
+  app.use(
+    express.static(clientDist, {
+      setHeaders(res, filePath) {
+        if (filePath.startsWith(assetsDir)) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        else if (/(index\.html|sw\.js)$/.test(filePath)) res.setHeader("Cache-Control", "no-cache");
+      },
+    })
+  );
+  // Un archivo de /assets que ya no existe es un 404, no la página.
+  app.use("/assets", (req, res) => res.status(404).end());
   app.get(/^(?!\/api).*/, (req, res) => {
-    res.sendFile(path.join(clientDist, "index.html"));
+    res.sendFile(path.join(clientDist, "index.html"), { cacheControl: false, headers: { "Cache-Control": "no-cache" } });
   });
 }
 
