@@ -15,6 +15,19 @@ import "./v2/v2.css";
 import { polyfillCountryFlagEmojis } from "country-flag-emoji-polyfill";
 import flagFontUrl from "country-flag-emoji-polyfill/dist/TwemojiCountryFlags.woff2?url";
 
+// Después de un despliegue, una pestaña vieja puede pedir un archivo que ya no existe: se recarga
+// una vez para tomar la versión nueva (la marca evita recargar sin fin si no hay señal).
+window.addEventListener("vite:preloadError", (event) => {
+  try {
+    if (Date.now() - Number(sessionStorage.getItem("fq_reload") || 0) < 60_000) return;
+    sessionStorage.setItem("fq_reload", String(Date.now()));
+  } catch {
+    return;
+  }
+  event.preventDefault();
+  window.location.reload();
+});
+
 applyStoredDensity();
 applyDevice();
 watchDevice();
