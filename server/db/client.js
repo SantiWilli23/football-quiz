@@ -19,10 +19,36 @@ export const db = createClient({
   authToken: process.env.DATABASE_AUTH_TOKEN,
 });
 
+// Columnas de todas las tablas, leídas de una sola vez al empezar las migraciones (contra Turso, un
+// PRAGMA por migración eran decenas de viajes). Cada migración mira columnas que ninguna otra agrega,
+// así que la foto no queda vieja para lo que se pregunta. Sin foto se consulta tabla por tabla.
+let snapshot = null;
+
+async function readColumns() {
+  try {
+    const { rows } = await db.execute(
+      "SELECT m.name AS t, p.name AS name FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type = 'table'"
+    );
+    const tables = new Map();
+    for (const r of rows) {
+      if (!tables.has(r.t)) tables.set(r.t, []);
+      tables.get(r.t).push({ name: r.name });
+    }
+    return tables;
+  } catch {
+    return null;
+  }
+}
+
+async function tableInfo(table) {
+  if (snapshot) return { rows: snapshot.get(table) || [] };
+  return db.execute(`PRAGMA table_info(${table})`);
+}
+
 // Cotrero: los puntajes que llegaron del teléfono (sin verificar) y los de una carrera jugada
 // contra el servidor (verified = 1) conviven; los verificados nunca se pisan con los otros.
 async function migrateCareerVerified() {
-  const info = await db.execute("PRAGMA table_info(career_scores)");
+  const info = await tableInfo("career_scores");
   if (info.rows.length === 0 || info.rows.some((r) => r.name === "verified")) return;
   await db.execute("ALTER TABLE career_scores ADD COLUMN verified INTEGER NOT NULL DEFAULT 0");
 }
@@ -34,9 +60,16 @@ export async function initSchema() {
     .split(";")
     .map((s) => s.trim())
     .filter(Boolean);
-  for (const statement of statements) {
-    await db.execute(statement);
+  await db.batch(statements, "write");
+  snapshot = await readColumns();
+  try {
+    await runMigrations();
+  } finally {
+    snapshot = null;
   }
+}
+
+async function runMigrations() {
   await migrateQuestionsTable();
   await migrateSpecialQuestionsTable();
   await migrateModeBKindConstraint();
@@ -66,7 +99,7 @@ export async function initSchema() {
 
 // Fichado: pistas gratis ganadas por intentos fallidos (cada 2 fallos, una).
 async function migrateFichadoFailHints() {
-  const info = await db.execute("PRAGMA table_info(fichado_games)");
+  const info = await tableInfo("fichado_games");
   if (info.rows.length === 0) return; // instalación nueva: ya sale del schema.sql
   if (info.rows.some((r) => r.name === "fail_hints")) return;
   await db.execute("ALTER TABLE fichado_games ADD COLUMN fail_hints INTEGER NOT NULL DEFAULT 0");
@@ -75,7 +108,7 @@ async function migrateFichadoFailHints() {
 // Campeón y descenso: en qué ventana se hizo la predicción ("inicio" o
 // "final"). Las de final de temporada valen la mitad: ya se sabe mucho más.
 async function migrateSeasonPredictionPhase() {
-  const info = await db.execute("PRAGMA table_info(season_predictions)");
+  const info = await tableInfo("season_predictions");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "phase")) return;
   await db.execute("ALTER TABLE season_predictions ADD COLUMN phase TEXT NOT NULL DEFAULT 'inicio'");
@@ -85,14 +118,14 @@ async function migrateSeasonPredictionPhase() {
 // Copa semanal en modo "cartas": se guarda la línea de tiempo del partido
 // simulado (JSON) para poder repetirlo en la cancha animada.
 async function migrateCupMatchEvents() {
-  const info = await db.execute("PRAGMA table_info(cup_matches)");
+  const info = await tableInfo("cup_matches");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "events")) return;
   await db.execute("ALTER TABLE cup_matches ADD COLUMN events TEXT");
 }
 
 async function migrateFichadoBonusHints() {
-  const info = await db.execute("PRAGMA table_info(fichado_games)");
+  const info = await tableInfo("fichado_games");
   if (info.rows.length === 0) return; // instalación nueva: ya sale del schema.sql
   if (info.rows.some((r) => r.name === "bonus_hints")) return;
   await db.execute("ALTER TABLE fichado_games ADD COLUMN bonus_hints INTEGER NOT NULL DEFAULT 0");
@@ -104,7 +137,7 @@ async function migrateFichadoBonusHints() {
 // deja agregar una columna a una UNIQUE existente con ALTER TABLE, así que
 // hay que reconstruirlas (mismo patrón que migrateModeBKindConstraint).
 async function migrateWordleLeague() {
-  const guessesInfo = await db.execute("PRAGMA table_info(wordle_guesses)");
+  const guessesInfo = await tableInfo("wordle_guesses");
   if (guessesInfo.rows.length === 0) return; // instalación nueva: ya sale del schema.sql
   if (guessesInfo.rows.some((r) => r.name === "league")) return;
 
@@ -156,7 +189,7 @@ async function migrateWordleLeague() {
 
 // Temporada online: mes actual con "Listo", temporada, actividad de cada manager y copas en el calendario.
 async function migrateDtSeason() {
-  const leagues = await db.execute("PRAGMA table_info(dt_leagues)");
+  const leagues = await tableInfo("dt_leagues");
   if (leagues.rows.length) {
     const names = new Set(leagues.rows.map((r) => r.name));
     if (!names.has("current_month")) {
@@ -169,7 +202,7 @@ async function migrateDtSeason() {
     if (!names.has("team_version")) await db.execute("ALTER TABLE dt_leagues ADD COLUMN team_version INTEGER NOT NULL DEFAULT 1");
     if (!names.has("month_started_at")) await db.execute("ALTER TABLE dt_leagues ADD COLUMN month_started_at TEXT");
   }
-  const members = await db.execute("PRAGMA table_info(dt_league_members)");
+  const members = await tableInfo("dt_league_members");
   if (members.rows.length) {
     const names = new Set(members.rows.map((r) => r.name));
     if (!names.has("ready_month")) await db.execute("ALTER TABLE dt_league_members ADD COLUMN ready_month INTEGER NOT NULL DEFAULT 0");
@@ -177,7 +210,7 @@ async function migrateDtSeason() {
     if (!names.has("last_active_at")) await db.execute("ALTER TABLE dt_league_members ADD COLUMN last_active_at TEXT");
     if (!names.has("expelled_at")) await db.execute("ALTER TABLE dt_league_members ADD COLUMN expelled_at TEXT");
   }
-  const fixtures = await db.execute("PRAGMA table_info(dt_league_fixtures)");
+  const fixtures = await tableInfo("dt_league_fixtures");
   if (fixtures.rows.length) {
     const names = new Set(fixtures.rows.map((r) => r.name));
     if (!names.has("comp")) await db.execute("ALTER TABLE dt_league_fixtures ADD COLUMN comp TEXT NOT NULL DEFAULT 'liga'");
@@ -194,7 +227,7 @@ async function migrateDtSeason() {
 // Draft de liga: orden de turnos para elegir equipo, opcional por liga.
 // Columnas nuevas y nullable/con default, entran con ALTER TABLE.
 async function migrateDtLeagueDraft() {
-  const info = await db.execute("PRAGMA table_info(dt_leagues)");
+  const info = await tableInfo("dt_leagues");
   if (info.rows.length === 0) return;
   const names = new Set(info.rows.map((r) => r.name));
   if (!names.has("draft_mode")) await db.execute("ALTER TABLE dt_leagues ADD COLUMN draft_mode INTEGER NOT NULL DEFAULT 0");
@@ -206,12 +239,12 @@ async function migrateDtLeagueDraft() {
 // en vivo humano-vs-humano con velocidad elegida (speed) y walkover a los 3
 // días si el rival nunca se conecta (live_started_at / live_*_joined / walkover).
 async function migrateDtLeagueColumns() {
-  const leaguesInfo = await db.execute("PRAGMA table_info(dt_leagues)");
+  const leaguesInfo = await tableInfo("dt_leagues");
   if (leaguesInfo.rows.length && !leaguesInfo.rows.some((r) => r.name === "weeks_per_month")) {
     await db.execute("ALTER TABLE dt_leagues ADD COLUMN weeks_per_month INTEGER NOT NULL DEFAULT 4");
   }
 
-  const fixturesInfo = await db.execute("PRAGMA table_info(dt_league_fixtures)");
+  const fixturesInfo = await tableInfo("dt_league_fixtures");
   if (fixturesInfo.rows.length) {
     const names = new Set(fixturesInfo.rows.map((r) => r.name));
     if (!names.has("month")) await db.execute("ALTER TABLE dt_league_fixtures ADD COLUMN month INTEGER NOT NULL DEFAULT 1");
@@ -232,7 +265,7 @@ async function migrateDtLeagueColumns() {
 // deja agregarlo después) y la validación queda en la ruta, que ya la hacía.
 async function migrateDuelDifficulty() {
   for (const table of ["duel_questions", "duels"]) {
-    const info = await db.execute(`PRAGMA table_info(${table})`);
+    const info = await tableInfo(table);
     if (info.rows.length === 0) continue;
     if (info.rows.some((r) => r.name === "difficulty")) continue;
     await db.execute(`ALTER TABLE ${table} ADD COLUMN difficulty TEXT NOT NULL DEFAULT 'dificil'`);
@@ -242,7 +275,7 @@ async function migrateDuelDifficulty() {
 // Comodín semanal: cada lado de un duelo puede jugarse "doble o nada" (ver
 // duels.js). Columnas nuevas nullable-por-default, entran con ALTER TABLE.
 async function migrateDuelWildcard() {
-  const info = await db.execute("PRAGMA table_info(duels)");
+  const info = await tableInfo("duels");
   if (info.rows.length === 0) return;
   const names = new Set(info.rows.map((r) => r.name));
   if (!names.has("challenger_wildcard")) await db.execute("ALTER TABLE duels ADD COLUMN challenger_wildcard INTEGER NOT NULL DEFAULT 0");
@@ -251,7 +284,7 @@ async function migrateDuelWildcard() {
 
 // Fuerza del plantel real de cada manager (ver dt-squad.js), guardada junto a su táctica.
 async function migrateDtTacticsPower() {
-  const info = await db.execute("PRAGMA table_info(dt_league_tactics)");
+  const info = await tableInfo("dt_league_tactics");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "power")) return;
   await db.execute("ALTER TABLE dt_league_tactics ADD COLUMN power REAL");
@@ -260,11 +293,11 @@ async function migrateDtTacticsPower() {
 // Pretemporada de la Liga Online DT: la liga solo arranca cuando todos los managers terminaron la suya.
 // Las ligas viejas quedan sin pretemporada pendiente.
 async function migrateDtPreseason() {
-  const leagues = await db.execute("PRAGMA table_info(dt_leagues)");
+  const leagues = await tableInfo("dt_leagues");
   if (leagues.rows.length && !leagues.rows.some((r) => r.name === "preseason_open")) {
     await db.execute("ALTER TABLE dt_leagues ADD COLUMN preseason_open INTEGER NOT NULL DEFAULT 0");
   }
-  const members = await db.execute("PRAGMA table_info(dt_league_members)");
+  const members = await tableInfo("dt_league_members");
   if (members.rows.length && !members.rows.some((r) => r.name === "preseason_ready")) {
     await db.execute("ALTER TABLE dt_league_members ADD COLUMN preseason_ready INTEGER NOT NULL DEFAULT 1");
   }
@@ -272,7 +305,7 @@ async function migrateDtPreseason() {
 
 // Dificultad de los clubes CPU de la Liga Online DT (facil, media o dificil).
 async function migrateDtCpuDifficulty() {
-  const info = await db.execute("PRAGMA table_info(dt_leagues)");
+  const info = await tableInfo("dt_leagues");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "cpu_difficulty")) return;
   await db.execute("ALTER TABLE dt_leagues ADD COLUMN cpu_difficulty TEXT NOT NULL DEFAULT 'media'");
@@ -280,7 +313,7 @@ async function migrateDtCpuDifficulty() {
 
 // Historial de juegos: puntuación 1-1000, duración y si fue un pleno (rendimiento máximo).
 async function migrateGameHistoryScore() {
-  const info = await db.execute("PRAGMA table_info(game_history)");
+  const info = await tableInfo("game_history");
   if (info.rows.length === 0) return;
   const names = new Set(info.rows.map((r) => r.name));
   if (!names.has("score")) await db.execute("ALTER TABLE game_history ADD COLUMN score INTEGER");
@@ -292,7 +325,7 @@ async function migrateGameHistoryScore() {
 // con a qué cruce pertenece para poder avanzar de ronda solo cuando se
 // resuelve (ver duel-tournaments.js). Columna nueva y nullable.
 async function migrateDuelTournamentMatch() {
-  const info = await db.execute("PRAGMA table_info(duels)");
+  const info = await tableInfo("duels");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "tournament_match_id")) return;
   await db.execute("ALTER TABLE duels ADD COLUMN tournament_match_id INTEGER REFERENCES duel_tournament_matches(id)");
@@ -301,7 +334,7 @@ async function migrateDuelTournamentMatch() {
 // Rivalidades: cada miembro puede marcar a otro del mismo grupo como su
 // "archienemigo" (ver groups.js). Columna nueva y nullable.
 async function migrateGroupMemberRival() {
-  const info = await db.execute("PRAGMA table_info(group_members)");
+  const info = await tableInfo("group_members");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "rival_id")) return;
   await db.execute("ALTER TABLE group_members ADD COLUMN rival_id INTEGER REFERENCES users(id)");
@@ -313,14 +346,14 @@ async function migrateGroupMemberRival() {
 // Juegos semanales: opt-in por grupo (los activa quien lo creó). Sin esto, los
 // juegos semanales no dan puntos en ese grupo.
 async function migrateGroupWeeklyGames() {
-  const info = await db.execute("PRAGMA table_info(groups_t)");
+  const info = await tableInfo("groups_t");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "weekly_games_enabled")) return;
   await db.execute("ALTER TABLE groups_t ADD COLUMN weekly_games_enabled INTEGER NOT NULL DEFAULT 0");
 }
 
 async function migrateGroupCards() {
-  const info = await db.execute("PRAGMA table_info(groups_t)");
+  const info = await tableInfo("groups_t");
   if (info.rows.length === 0) return;
   if (info.rows.some((r) => r.name === "cards_enabled")) return;
   await db.execute("ALTER TABLE groups_t ADD COLUMN cards_enabled INTEGER NOT NULL DEFAULT 0");
@@ -333,7 +366,7 @@ async function migrateGroupCards() {
 // posición y división al cerrar la temporada — se puede tener la liga
 // activada sin repartir sobres.
 async function migrateGroupLeague() {
-  const info = await db.execute("PRAGMA table_info(groups_t)");
+  const info = await tableInfo("groups_t");
   if (info.rows.length === 0) return;
   if (!info.rows.some((r) => r.name === "league_enabled")) {
     await db.execute("ALTER TABLE groups_t ADD COLUMN league_enabled INTEGER NOT NULL DEFAULT 0");
@@ -346,13 +379,13 @@ async function migrateGroupLeague() {
 // Instalaciones anteriores tienen `users` sin la columna del avatar dibujado.
 // Es una columna nueva y nullable, así que entra con un ALTER TABLE simple.
 async function migrateAvatarConfig() {
-  const info = await db.execute("PRAGMA table_info(users)");
+  const info = await tableInfo("users");
   if (!info.rows.some((r) => r.name === "avatar_config")) {
     await db.execute("ALTER TABLE users ADD COLUMN avatar_config TEXT");
   }
   // Foto de perfil (data URL ya reducida por el cliente) y datos extra del
   // perfil (frase, equipo del corazón, banner) como JSON. Columnas nullable.
-  const names = new Set((await db.execute("PRAGMA table_info(users)")).rows.map((r) => r.name));
+  const names = new Set((await tableInfo("users")).rows.map((r) => r.name));
   if (!names.has("photo")) await db.execute("ALTER TABLE users ADD COLUMN photo TEXT");
   if (!names.has("profile")) await db.execute("ALTER TABLE users ADD COLUMN profile TEXT");
 }
@@ -370,7 +403,7 @@ async function migrateModeBKindConstraint() {
     const createSql = info.rows[0]?.sql;
     if (!createSql || createSql.includes("grupal")) continue;
 
-    const columns = (await db.execute(`PRAGMA table_info(${table})`)).rows
+    const columns = (await tableInfo(table)).rows
       .map((r) => r.name)
       .join(", ");
 
@@ -394,7 +427,7 @@ async function migrateModeBKindConstraint() {
 // (scheduled_date UNIQUE). Rebuild it to support multiple questions per
 // day via the `slot` column, without losing existing rows/ids.
 async function migrateQuestionsTable() {
-  const info = await db.execute("PRAGMA table_info(questions)");
+  const info = await tableInfo("questions");
   const hasSlot = info.rows.some((r) => r.name === "slot");
   if (hasSlot) return;
 
@@ -434,7 +467,7 @@ async function migrateQuestionsTable() {
 // option_a/option_b (needed for "¿Qué prefieres?"). Nullable columns can
 // be added in place with ALTER TABLE, no rebuild required.
 async function migrateSpecialQuestionsTable() {
-  const info = await db.execute("PRAGMA table_info(special_questions)");
+  const info = await tableInfo("special_questions");
   const hasOptionA = info.rows.some((r) => r.name === "option_a");
   if (hasOptionA) return;
 
@@ -446,7 +479,7 @@ async function migrateSpecialQuestionsTable() {
 // temporada. Todo aditivo: ningún dato existente se toca. Un club que ya tenía
 // miembros queda en pretemporada (sin temporada iniciada) hasta que su dueño la inicie.
 async function addColumn(table, column, ddl) {
-  const info = await db.execute(`PRAGMA table_info(${table})`);
+  const info = await tableInfo(table);
   if (info.rows.length === 0 || info.rows.some((r) => r.name === column)) return;
   await db.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
 }

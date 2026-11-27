@@ -1592,3 +1592,9 @@ CREATE TABLE IF NOT EXISTS card_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_card_history_card ON card_history(card, id);
+
+-- Datos internos del servidor (por ejemplo, la huella del último seed aplicado).
+CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

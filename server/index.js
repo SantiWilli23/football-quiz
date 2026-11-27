@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import http from "node:http";
 
-import { initSchema } from "./db/client.js";
+import { prepareDatabase } from "./db/seed.js";
 import { attachWsRelay } from "./ws-relay.js";
 import { attachDtLiveWs } from "./dt-live.js";
 import authRoutes from "./routes/auth.js";
@@ -181,7 +181,7 @@ function startReminderTimer() {
   tick();
 }
 
-initSchema()
+prepareDatabase()
   .then(() => {
     httpServer.listen(PORT, () => {
       console.log(`Futotal API escuchando en el puerto ${PORT} (con WS relay en /ws)`);

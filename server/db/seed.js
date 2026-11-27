@@ -1,7 +1,12 @@
 import "dotenv/config";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { db, initSchema } from "./client.js";
 import { DUEL_POOL } from "./duel-pool.js";
 import { seedEquipoJugador } from "./seed-equipo-jugador.js";
+import { redesignOn } from "../utils/clubs.js";
 
 function dateOffset(days) {
   const d = new Date();
@@ -2678,9 +2683,8 @@ async function upsertSpecialQuestion(type, prompt, scheduled_date, option_a = nu
 }
 
 async function seed() {
-  await initSchema();
-
-  for (let day = 0; day < NUM_DAYS; day++) {
+  // Con el rediseño, Trivia y Modo B están retirados: no se programan más preguntas.
+  for (let day = 0; !redesignOn() && day < NUM_DAYS; day++) {
     const scheduled_date = dateOffset(day);
 
     // Modo A: trivia normal
@@ -2696,8 +2700,8 @@ async function seed() {
 
   // Las preguntas de los duelos no se programan por fecha: viven en su propia
   // tabla y se sortean cinco en cada duelo. Se insertan una vez y listo.
-  for (const q of DUEL_POOL) {
-    await db.execute({
+  await db.batch(
+    DUEL_POOL.map((q) => ({
       sql: `INSERT INTO duel_questions (question, option_a, option_b, option_c, option_d, correct_answer, difficulty)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(question) DO UPDATE SET
@@ -2705,8 +2709,9 @@ async function seed() {
               option_c = excluded.option_c, option_d = excluded.option_d,
               correct_answer = excluded.correct_answer, difficulty = excluded.difficulty`,
       args: [q.question, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_answer, q.difficulty],
-    });
-  }
+    })),
+    "write"
+  );
 
   // Versiones anteriores del seed pre-creaban las preguntas de personalidad
   // para los 20 días siguientes, lo que congelaba al protagonista con la lista
@@ -2725,14 +2730,62 @@ async function seed() {
   await seedEquipoJugador();
 
   console.log(
-    `Seed completado: ${NUM_DAYS} días x 3 preguntas trivia (Modo A) + 2 preguntas especiales (Modo B) + ${DUEL_POOL.length} preguntas de duelo.`
+    redesignOn()
+      ? `Seed completado: ${DUEL_POOL.length} preguntas de duelo (Trivia y Modo B retirados).`
+      : `Seed completado: ${NUM_DAYS} días de Trivia y Modo B + ${DUEL_POOL.length} preguntas de duelo.`
   );
-  console.log(`Modo A: General / Liga Chilena / Europa (Aumentada dificultad)`);
-  console.log(`Modo B: ¿Quién es más? / ¿Qué prefieres? (la de personalidad la arma /api/mode-b por grupo)`);
-  process.exit(0);
 }
 
-seed().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Todo lo que alimenta el esquema y el seed. Si agregás otra fuente de datos, sumala acá.
+const SEED_SOURCES = [
+  "schema.sql",
+  "client.js",
+  "seed.js",
+  "duel-pool.js",
+  "seed-equipo-jugador.js",
+  "../data/equipo-jugador-players.json",
+  "../data/club-aliases.json",
+];
+
+export function seedFingerprint() {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const hash = crypto.createHash("sha256");
+  for (const name of SEED_SOURCES) {
+    const file = path.join(dir, name);
+    hash.update(name);
+    if (fs.existsSync(file)) hash.update(fs.readFileSync(file));
+  }
+  // Sin el rediseño la Trivia y el Modo B se programan 80 días desde hoy: la fecha entra en la
+  // huella para que el calendario siga avanzando.
+  hash.update(redesignOn() ? "futotal2" : `clasico:${dateOffset(0)}`);
+  return hash.digest("hex");
+}
+
+// Deja la base lista antes de abrir el puerto. Si nada cambió desde la última vez, es una sola
+// consulta. La huella se guarda al final: un seed a medias se repite en el arranque siguiente.
+export async function prepareDatabase({ force = false } = {}) {
+  const fingerprint = seedFingerprint();
+  if (!force) {
+    const saved = await db
+      .execute("SELECT value FROM app_meta WHERE key = 'seed_hash'")
+      .catch(() => null); // base nueva: todavía no existe la tabla
+    if (saved?.rows[0]?.value === fingerprint) return { seeded: false };
+  }
+  await initSchema();
+  await seed();
+  await db.execute({
+    sql: "INSERT INTO app_meta (key, value) VALUES ('seed_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    args: [fingerprint],
+  });
+  return { seeded: true };
+}
+
+// `npm run seed` a mano: siempre corre entero, para poder reparar datos.
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  prepareDatabase({ force: true })
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+}
