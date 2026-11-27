@@ -1,6 +1,6 @@
 import { db } from "../db/client.js";
 import { grant, safely } from "./achievements.js";
-import { addDays, mondayOf, todayStr } from "./points.js";
+import { addDays, chileHour, mondayOf, todayStr } from "./points.js";
 import { COPA_POINTS, creditPointsToGroup } from "./ledger.js";
 
 // Copa semanal automática (Futotal 2.0), sin inscripción.
@@ -138,6 +138,16 @@ export async function settleCup(groupId, monday) {
 }
 
 // La última copa terminada de un club, por si nadie la había repartido todavía.
-export async function settleLastCup(groupId) {
-  return settleCup(groupId, addDays(mondayOf(todayStr()), -7));
+// Una vez revisada queda marcada en memoria, para no repetir las consultas en cada visita. No se
+// marca el lunes antes de las 06:00: hasta esa hora todavía entra el partido del domingo jugado sin señal.
+const reviewed = new Map(); // club -> { monday, result }
+export async function settleLastCup(groupId, now = new Date()) {
+  const today = todayStr(now);
+  const monday = addDays(mondayOf(today), -7);
+  const done = reviewed.get(groupId);
+  if (done?.monday === monday) return done.result;
+  const final = today !== mondayOf(today) || chileHour(now) >= 6;
+  const result = await settleCup(groupId, monday);
+  if (final) reviewed.set(groupId, { monday, result: { ...result, credited: 0, cached: true } });
+  return result;
 }

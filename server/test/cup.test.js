@@ -121,3 +121,30 @@ test("una copa que todavía no terminó no se reparte", async () => {
   const res = await cup.settleCup(groupId, "2099-01-05");
   assert.equal(res.settled, false);
 });
+
+test("la copa pasada se revisa una sola vez por club, salvo el lunes antes de las 06:00", async () => {
+  const { db, initSchema } = await import("../db/client.js");
+  const { settleLastCup } = await import("../utils/cup.js");
+  await initSchema();
+  let queries = 0;
+  const { execute } = db;
+  db.execute = (...a) => { queries += 1; return execute.apply(db, a); };
+  try {
+    const early = new Date("2026-03-09T07:00:00Z"); // lunes 04:00 en Chile
+    await settleLastCup(987, early);
+    queries = 0;
+    await settleLastCup(987, early);
+    assert.ok(queries > 0, "antes de las 06:00 se vuelve a mirar");
+
+    const later = new Date("2026-03-09T15:00:00Z"); // lunes mediodía
+    await settleLastCup(987, later);
+    queries = 0;
+    assert.equal((await settleLastCup(987, later)).cached, true);
+    assert.equal(queries, 0);
+
+    await settleLastCup(987, new Date("2026-03-16T15:00:00Z"));
+    assert.ok(queries > 0, "la semana siguiente se revisa de nuevo");
+  } finally {
+    db.execute = execute;
+  }
+});

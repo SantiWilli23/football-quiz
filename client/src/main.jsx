@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App.jsx";
+import { loadFutotal2 } from "./v2/useFutotal2.js";
 import ScoreCelebration from "./components/ScoreCelebration.jsx";
 import { AuthProvider } from "./context/AuthContext.jsx";
 import { GroupProvider } from "./context/GroupContext.jsx";
@@ -27,6 +28,15 @@ window.addEventListener("vite:preloadError", (event) => {
   event.preventDefault();
   window.location.reload();
 });
+
+// Se adelanta lo que la portada va a pedir igual, para no encadenar un viaje detrás de otro: las
+// funciones activas y, con sesión iniciada en «/» o «/hoy», el código de «Hoy» (a la par de /auth/me).
+loadFutotal2();
+try {
+  if (localStorage.getItem("fq_token") && ["/", "/hoy"].includes(window.location.pathname)) {
+    import("./v2/Hoy.jsx").catch(() => {});
+  }
+} catch { /* sin storage */ }
 
 applyStoredDensity();
 applyDevice();

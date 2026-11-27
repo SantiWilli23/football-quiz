@@ -20,13 +20,18 @@ const TABS = [
 ];
 
 let streakCache = null;
+let streakPending = null;
+const loadStreak = () => {
+  streakPending ||= api.get("/clubs/me/streak").finally(() => { streakPending = null; });
+  return streakPending;
+};
 export function useStreak() {
   const { user } = useAuth();
   const [streak, setStreak] = useState(streakCache);
   useEffect(() => {
     if (!user) return undefined;
     let alive = true;
-    api.get("/clubs/me/streak").then((r) => { streakCache = r.data; if (alive) setStreak(r.data); }).catch(() => {});
+    loadStreak().then((r) => { streakCache = r.data; if (alive) setStreak(r.data); }).catch(() => {});
     return () => { alive = false; };
   }, [user]);
   return streak;

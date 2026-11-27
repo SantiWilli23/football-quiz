@@ -50,7 +50,10 @@ export async function runJobs({ today = todayStr(), send = sendToUser, now = new
   await step("copas", async () => {
     const clubs = (await db.execute("SELECT id FROM groups_t WHERE season_started_at IS NOT NULL")).rows;
     let settled = 0;
-    for (const c of clubs) if ((await settleLastCup(c.id)).settled) settled += 1;
+    for (const c of clubs) {
+      const cup = await settleLastCup(c.id);
+      if (cup.settled && !cup.cached) settled += 1;
+    }
     return { clubs: clubs.length, repartidas: settled };
   }, out);
   await step("meses", async () => ({ cerrados: (await closeDueMonths(today)).length }), out);
