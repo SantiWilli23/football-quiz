@@ -83,11 +83,21 @@ function RouteFallback() {
 }
 
 function PrivateRoute({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-bg text-gray-500 text-sm">
         Cargando...
+      </div>
+    );
+  }
+  if (!user && offline && localStorage.getItem("fq_token")) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-bg text-gray-500 text-sm px-6 text-center">
+        <p>No se pudo conectar. Tu sesión sigue guardada.</p>
+        <button type="button" onClick={() => window.location.reload()} className="rounded-xl border border-current px-5 py-2">
+          Reintentar
+        </button>
       </div>
     );
   }

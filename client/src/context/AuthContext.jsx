@@ -7,6 +7,7 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [offline, setOffline] = useState(false);
 
   const refreshMe = useCallback(async () => {
     const token = localStorage.getItem("fq_token");
@@ -20,10 +21,17 @@ export function AuthProvider({ children }) {
       const { data } = await api.get("/auth/me");
       setUser(data.user);
       setStats(data.stats);
-    } catch {
-      localStorage.removeItem("fq_token");
-      setUser(null);
-      setStats(null);
+      setOffline(false);
+    } catch (err) {
+      // Solo se cierra la sesión si el servidor rechaza la cuenta. Sin señal o con el
+      // servidor arrancando se conserva el token (y lo que ya estaba cargado).
+      if ([401, 403, 404].includes(err?.response?.status)) {
+        localStorage.removeItem("fq_token");
+        setUser(null);
+        setStats(null);
+      } else {
+        setOffline(true);
+      }
     } finally {
       setLoading(false);
     }
@@ -71,7 +79,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, stats, loading, login, register, logout, refreshMe }}>
+    <AuthContext.Provider value={{ user, stats, loading, offline, login, register, logout, refreshMe }}>
       {children}
     </AuthContext.Provider>
   );
