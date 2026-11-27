@@ -14,11 +14,26 @@ router.get("/features", (req, res) => res.json({ futotal2: redesignOn(), games: 
 
 // Partido de práctica: 6 preguntas (2 + 2 + 2) iguales para todos ese día. Se corrige en el
 // teléfono y no da puntos, así que las respuestas viajan con las preguntas.
+// Se arma una vez por día y queda en memoria (se guarda la promesa: los pedidos simultáneos
+// comparten el mismo armado; si falla, el siguiente lo vuelve a intentar).
+let practice = { date: null, items: null };
+function practiceFor(date) {
+  if (practice.date !== date) {
+    const build = async () => {
+      const rand = rng(dailySeed(date, "practica-portada"));
+      return [...quienItems(rand, 2), ...masMenosItems(rand, 2), ...(await penalItems(rand, 2))];
+    };
+    const entry = { date, items: build() };
+    entry.items.catch(() => { if (practice === entry) practice = { date: null, items: null }; });
+    practice = entry;
+  }
+  return practice.items;
+}
+
 router.get("/practice", limiter, async (req, res) => {
   try {
-    const rand = rng(dailySeed(todayStr(), "practica-portada"));
-    const items = [...quienItems(rand, 2), ...masMenosItems(rand, 2), ...(await penalItems(rand, 2))];
-    res.json({ date: todayStr(), items });
+    const date = todayStr();
+    res.json({ date, items: await practiceFor(date) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Error del servidor" });
