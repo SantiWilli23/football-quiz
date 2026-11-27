@@ -5,7 +5,7 @@ import { addDays, todayStr } from "../utils/points.js";
 import { redesignOn } from "../utils/clubs.js";
 import { rng, dailySeed, shuffle } from "../utils/futgames.js";
 import { checkAlerts, runJobs } from "../utils/jobs.js";
-import { matchFor, quienItems, masMenosItems, penalItems } from "../utils/daily-match.js";
+import { matchFor, forgetMatch, quienItems, masMenosItems, penalItems } from "../utils/daily-match.js";
 import { KITS, eventOn } from "../utils/events.js";
 import { CARDS, SBC_FILTERS, previewSbcFilter, refreshCustomSbcs } from "./cards.js";
 import { eligibleNations } from "../utils/tournament.js";
@@ -104,6 +104,7 @@ adminRouter.post("/match/:date/reroll", async (req, res) => {
     if (!fresh) return res.status(409).json({ error: "No se encontró otra pregunta distinta" });
     items[idx] = fresh;
     await db.execute({ sql: "UPDATE daily_matches SET items_json = ? WHERE date = ?", args: [JSON.stringify(items), date] });
+    forgetMatch(date);
     res.json({ ok: true, idx, item: fresh });
   } catch (err) {
     console.error(err);

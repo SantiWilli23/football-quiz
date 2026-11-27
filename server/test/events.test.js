@@ -246,6 +246,7 @@ test("partido temático: al terminar el partido del día se gana la insignia y e
   const date = todayStr();
   await eventDay(date, "superclasico");
   await db.execute({ sql: "DELETE FROM daily_matches WHERE date = ?", args: [date] });
+  dm.forgetMatch(date);
   const u = await newUser("premio");
   const items = await dm.matchFor(date);
   assert.ok(items.some((i) => i.kind === "especial"));

@@ -82,11 +82,16 @@ export function masMenosItems(rand, n) {
 }
 
 export async function penalItems(rand, n, area = null) {
-  const a = (await db.execute("SELECT id, question, category, option_a, option_b, option_c, option_d, correct_answer FROM questions")).rows.map((r) => ({ ...r, src: "t" }));
-  const b = (await db.execute("SELECT id, question, option_a, option_b, option_c, option_d, correct_answer FROM duel_questions")).rows.map((r) => ({ ...r, src: "d" }));
+  const [trivia, duel, answered] = await Promise.all([
+    db.execute("SELECT id, question, category, option_a, option_b, option_c, option_d, correct_answer FROM questions"),
+    db.execute("SELECT id, question, option_a, option_b, option_c, option_d, correct_answer FROM duel_questions"),
+    db.execute("SELECT question_key, shown, correct FROM question_stats WHERE shown >= 20"),
+  ]);
+  const a = trivia.rows.map((r) => ({ ...r, src: "t" }));
+  const b = duel.rows.map((r) => ({ ...r, src: "d" }));
   // Calibración: con 20 respuestas o más, una pregunta que acierta casi todo el mundo (95%+) o casi
   // nadie (10% o menos) se saca de la tanda para que el partido salga parejo todos los días.
-  const stats = new Map((await db.execute("SELECT question_key, shown, correct FROM question_stats WHERE shown >= 20")).rows.map((r) => [r.question_key, Number(r.correct) / Number(r.shown)]));
+  const stats = new Map(answered.rows.map((r) => [r.question_key, Number(r.correct) / Number(r.shown)]));
   const calibrated = (r) => { const p = stats.get(`${r.src}:${r.id}`); return p === undefined || (p < 0.95 && p > 0.1); };
   const tagged = [...a, ...b].filter(calibrated).filter((r) => !area || (r.src === "t" ? TRIVIA_AREA[r.category] || "actualidad" : "leyendas") === area);
   const bank = shuffle(tagged, rand).slice(0, n);
@@ -113,17 +118,37 @@ export async function trainingItems(area, seed) {
 
 // Genera (o recupera) el partido de una fecha. Es determinista por fecha, así que
 // dos servidores o un reinicio dan lo mismo; se guarda para fijarlo.
+// El partido de una fecha no cambia una vez guardado, así que queda en memoria (como texto: cada
+// quien recibe su propia copia). Si algo lo reescribe, tiene que llamar a forgetMatch.
+const memo = new Map();
+const MEMO_MAX = 90;
+function remember(date, json) {
+  if (memo.size >= MEMO_MAX) memo.delete(memo.keys().next().value);
+  memo.set(date, json);
+}
+export const forgetMatch = (date) => memo.delete(date);
+
+const savedMatch = async (date) => (await db.execute({ sql: "SELECT items_json FROM daily_matches WHERE date = ?", args: [date] })).rows[0]?.items_json;
+
 export async function matchFor(date) {
-  const saved = (await db.execute({ sql: "SELECT items_json FROM daily_matches WHERE date = ?", args: [date] })).rows[0];
-  if (saved) return JSON.parse(saved.items_json);
+  const cached = memo.get(date);
+  if (cached) return JSON.parse(cached);
+  const saved = await savedMatch(date);
+  if (saved) {
+    remember(date, saved);
+    return JSON.parse(saved);
+  }
   const rand = rng(dailySeed(date, "partido-del-dia"));
   let items = [...quienItems(rand, PART_ITEMS[0]), ...masMenosItems(rand, PART_ITEMS[1]), ...(await penalItems(rand, PART_ITEMS[2]))];
   // Día de partido temático: el tercer tiempo es el juego especial del evento (en vez de los penales).
   const ev = await eventOn(date);
   const special = ev ? specialItems(ev, date) : null;
   if (special) items = [...items.filter((i) => i.part !== 3), ...special];
-  await db.execute({ sql: "INSERT OR IGNORE INTO daily_matches (date, items_json) VALUES (?, ?)", args: [date, JSON.stringify(items)] });
-  return items;
+  const ins = await db.execute({ sql: "INSERT OR IGNORE INTO daily_matches (date, items_json) VALUES (?, ?)", args: [date, JSON.stringify(items)] });
+  // Si otro pedido lo guardó primero, vale el guardado.
+  const json = ins.rowsAffected > 0 ? JSON.stringify(items) : await savedMatch(date);
+  remember(date, json);
+  return JSON.parse(json);
 }
 
 // Lo que ve el cliente antes de responder: sin la respuesta correcta ni el valor oculto.

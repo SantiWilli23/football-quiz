@@ -43,9 +43,7 @@ router.get("/today", async (req, res) => {
     const date = todayStr();
     // Antes de armar el partido se mira si hoy hay un clásico o una final real.
     if (redesignOn()) await ensureEventsDetected(date);
-    const items = await matchFor(date);
-    const answered = await answersOf(req.userId, date);
-    const result = await resultOf(req.userId, date);
+    const [items, answered, result] = await Promise.all([matchFor(date), answersOf(req.userId, date), resultOf(req.userId, date)]);
     if (result) {
       const card = (await db.execute({ sql: "SELECT player_name FROM daily_cards WHERE user_id = ? AND date = ?", args: [req.userId, date] })).rows[0];
       result.dailyCard = card ? card.player_name : null;
@@ -61,9 +59,8 @@ router.post("/answer", async (req, res) => {
   try {
     const date = todayStr();
     const idx = Number(req.body?.idx);
-    const items = await matchFor(date);
-    const answered = await answersOf(req.userId, date);
-    if (await resultOf(req.userId, date)) return res.status(409).json({ error: "Ya jugaste el partido de hoy" });
+    const [items, answered, closed] = await Promise.all([matchFor(date), answersOf(req.userId, date), resultOf(req.userId, date)]);
+    if (closed) return res.status(409).json({ error: "Ya jugaste el partido de hoy" });
     if (!Number.isInteger(idx) || idx !== answered.length || idx >= items.length) {
       return res.status(409).json({ error: "Respuesta fuera de orden", next: answered.length });
     }
@@ -82,17 +79,17 @@ router.post("/answer", async (req, res) => {
       args: [req.userId, date, idx, answer, Math.round(ms), ok ? 1 : 0, points, item.area || null, Math.max(0, 1 - ms / item.limitMs)],
     });
     if (ins.rowsAffected === 0) return res.status(409).json({ error: "Esa pregunta ya se respondió" });
-    await db.execute({
+    await Promise.all([db.execute({
       sql: `INSERT INTO daily_match_runs (user_id, date, started_at, last_at) VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id, date) DO UPDATE SET last_at = excluded.last_at`,
       args: [req.userId, date, now, now],
-    });
+    }),
     // Calibración liviana: cuánta gente acierta cada pregunta y en cuánto tiempo.
-    await db.execute({
+    db.execute({
       sql: `INSERT INTO question_stats (question_key, kind, shown, correct, total_ms) VALUES (?, ?, 1, ?, ?)
             ON CONFLICT(question_key) DO UPDATE SET shown = shown + 1, correct = correct + excluded.correct, total_ms = total_ms + excluded.total_ms`,
       args: [item.key, item.kind, ok ? 1 : 0, Math.round(ms)],
-    });
+    })]);
     res.json({ ok, correct: item.answer, rightValue: item.rightValue ?? null, points: Math.round(points * 10) / 10, ms: Math.round(ms), done: idx + 1 === items.length });
   } catch (err) {
     console.error(err);
@@ -103,10 +100,8 @@ router.post("/answer", async (req, res) => {
 // Cierra el partido de una fecha: arma el marcador por partes y lo suma al instante a los
 // clubes. Idempotente: si ya estaba cerrado devuelve el resultado guardado.
 async function closeMatch(userId, date) {
-  const items = await matchFor(date);
-  const prev = await resultOf(userId, date);
+  const [items, prev, answered] = await Promise.all([matchFor(date), resultOf(userId, date), answersOf(userId, date)]);
   if (prev) return { status: 200, body: { ...prev, already: true } };
-  const answered = await answersOf(userId, date);
   if (answered.length < items.length) return { status: 409, body: { error: "Faltan preguntas por responder", answered: answered.length } };
   const { parts, total } = partTotals(answered.map((a) => ({ part: items[a.idx].part, points: a.points })));
   const ins = await db.execute({
@@ -114,28 +109,36 @@ async function closeMatch(userId, date) {
     args: [userId, date, parts[0], parts[1], parts[2], total],
   });
   if (ins.rowsAffected === 0) return { status: 200, body: { ...(await resultOf(userId, date)), already: true } };
-  const club = await creditPoints(userId, date, "partido_dia", total);
+  // Solo quien insertó el resultado llega acá. Estos premios no dependen entre sí (van a la vez);
+  // los logros, que leen la carta y la insignia, van después.
   // Carta del día: si aciertas el primer «¿Quién es?», te llevas a ese jugador (edición con la fecha).
-  let dailyCard = null;
-  if (answered.find((a) => a.idx === 0)?.ok) {
-    dailyCard = items[0].options[items[0].answer];
-    await db.execute({ sql: "INSERT OR IGNORE INTO daily_cards (user_id, date, player_name) VALUES (?, ?, ?)", args: [userId, date, dailyCard] });
-  }
+  const dailyCard = answered.find((a) => a.idx === 0)?.ok ? items[0].options[items[0].answer] : null;
   const quality = packQualityForTotal(total);
-  await grantPack(userId, date, quality, `partido-${date}`);
   // Partido temático: insignia del evento y un sobre del evento (de la temática del kit).
-  let eventReward = null;
-  const ev = await eventOn(date);
-  if (ev) {
+  const rewardEvent = async () => {
+    const ev = await eventOn(date);
+    if (!ev) return null;
     const kit = kitByKey(ev.kit_key);
-    await db.execute({ sql: "INSERT OR IGNORE INTO event_badges (user_id, date, kit_key, kind) VALUES (?, ?, ?, 'partido')", args: [userId, date, ev.kit_key] });
-    const packRes = await db.execute({ sql: "INSERT OR IGNORE INTO card_packs (user_id, date, source, theme) VALUES (?, ?, ?, ?)", args: [userId, date, `bueno-evento-${date}`, kit?.sbcTheme || null] });
-    eventReward = { badge: kit?.badge || null, pack: packRes.rowsAffected > 0 };
-  }
+    const [, packRes] = await Promise.all([
+      db.execute({ sql: "INSERT OR IGNORE INTO event_badges (user_id, date, kit_key, kind) VALUES (?, ?, ?, 'partido')", args: [userId, date, ev.kit_key] }),
+      db.execute({ sql: "INSERT OR IGNORE INTO card_packs (user_id, date, source, theme) VALUES (?, ?, ?, ?)", args: [userId, date, `bueno-evento-${date}`, kit?.sbcTheme || null] }),
+    ]);
+    return { badge: kit?.badge || null, pack: packRes.rowsAffected > 0 };
+  };
   // Si con este partido jugaron todos los miembros de algún club, el club gana un sobre extra.
-  const clubIds = (await db.execute({ sql: "SELECT group_id FROM group_members WHERE user_id = ?", args: [userId] })).rows;
-  let clubPack = false;
-  for (const c of clubIds) if ((await grantClubStreakPacks(c.group_id, date)) > 0) clubPack = true;
+  const rewardClubStreaks = async () => {
+    const clubIds = (await db.execute({ sql: "SELECT group_id FROM group_members WHERE user_id = ?", args: [userId] })).rows;
+    let granted = false;
+    for (const c of clubIds) if ((await grantClubStreakPacks(c.group_id, date)) > 0) granted = true;
+    return granted;
+  };
+  const [club, eventReward, clubPack] = await Promise.all([
+    creditPoints(userId, date, "partido_dia", total),
+    rewardEvent(),
+    rewardClubStreaks(),
+    grantPack(userId, date, quality, `partido-${date}`),
+    dailyCard && db.execute({ sql: "INSERT OR IGNORE INTO daily_cards (user_id, date, player_name) VALUES (?, ?, ?)", args: [userId, date, dailyCard] }),
+  ]);
   // Logros (Futotal 2.0): primer partido, perfecto, rachas, semana completa, hincha fiel y fantasma.
   if (redesignOn()) {
     const dates = (await db.execute({ sql: "SELECT date FROM daily_match_results WHERE user_id = ?", args: [userId] })).rows.map((r) => r.date);

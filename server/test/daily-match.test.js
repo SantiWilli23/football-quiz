@@ -222,3 +222,40 @@ test("sin señal: se envían las respuestas al volver, con piso de tiempo y una 
   const row = (await ledger.clubTable(groupId, "hoy", todayStr())).find((x) => x.userId === sara);
   assert.equal(row.points, r.body.total);
 });
+
+test("matchFor en memoria devuelve lo mismo, sin consultar y sin compartir el objeto", async () => {
+  const first = await dm.matchFor("2026-05-01");
+  const { execute } = db;
+  let queries = 0;
+  db.execute = (...a) => { queries += 1; return execute.apply(db, a); };
+  try {
+    const again = await dm.matchFor("2026-05-01");
+    assert.deepEqual(again, first);
+    again[0].answer = 99;
+    assert.deepEqual(await dm.matchFor("2026-05-01"), first);
+  } finally {
+    db.execute = execute;
+  }
+  assert.equal(queries, 0);
+  dm.forgetMatch("2026-05-01");
+  assert.deepEqual(await dm.matchFor("2026-05-01"), first, "lo guardado en la base es lo mismo");
+});
+
+test("cerrar dos veces a la vez no duplica premios ni puntos", async () => {
+  const { groupId, userIds } = await makeGroup(db, { name: "Doble", members: ["rita", "saul"] });
+  await db.execute({ sql: "UPDATE groups_t SET season_started_at = '2026-01-01' WHERE id = ?", args: [groupId] });
+  const [rita] = userIds;
+  const full = await dm.matchFor(todayStr());
+  for (let i = 0; i < full.length; i++) await call("post", "/answer", { userId: rita, body: { idx: i, answer: full[i].answer, ms: 1500 } });
+
+  const both = await Promise.all([call("post", "/finish", { userId: rita }), call("post", "/finish", { userId: rita })]);
+  assert.deepEqual(both.map((r) => r.status), [200, 200]);
+  assert.equal(both.filter((r) => r.body.already === false).length, 1);
+  await call("post", "/finish", { userId: rita });
+
+  const n = async (table) => Number((await db.execute({ sql: `SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`, args: [rita] })).rows[0].n);
+  assert.equal(await n("daily_match_results"), 1);
+  assert.equal(await n("points_ledger"), 1);
+  assert.equal(await n("card_packs"), 1);
+  assert.equal(await n("daily_cards"), 1);
+});
